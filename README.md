@@ -31,7 +31,9 @@ git clone https://github.com/hahahahahahahahah6/md-link-check.git
 md-link-check README.md docs/
 ```
 
-Scans files recursively for directories (`*.md`). Example output:
+Scans directories recursively for `.md` and `.markdown` files (case-insensitive).
+Directories named `.git`, `node_modules`, `__pycache__`, `.venv`, and `venv`
+are skipped. Explicit file paths are scanned regardless of extension. Example output:
 
 ```
 $ python3 md_link_check.py README.md docs/
@@ -54,23 +56,31 @@ Options:
 
 - `--no-network` — skip http(s) checks, verify local links only. Made for
   sandboxes and offline CI.
+- `--version` — print the version.
 - `--json` — machine-readable output: `{"checked": 24, "broken": 3, "files": {...}}`.
 
 What it checks:
 
 - `[text](url)` links and `![alt](src)` image sources (images are flagged
   separately as `BROKEN (img)`), including URLs with balanced parentheses
-  like `https://en.wikipedia.org/wiki/Python_(programming_language)`
-- Reference-style links: `[text][label]`, `[text][]`, `![alt][label]`
+  like `https://en.wikipedia.org/wiki/Python_(programming_language)`.
+  Angle destinations such as `[text](<my file.md>)` and optional titles
+  in double quotes, single quotes, or parentheses are supported.
+- Reference-style links and images: `[text][label]`, `[text][]`, `[label]`,
+  `![alt][label]`, and `![label]` when a matching definition exists.
+  Definitions also support angle destinations. Footnote references are skipped.
+- HTML `<a href="...">` and `<img src="...">` with quoted attributes
 - `<https://...>` autolinks and bare `https://...` URLs
 - Local links resolve relative to each markdown file; `/root/relative` links
   resolve against the scanned directory, and `%20`-style URL-encoded paths
-  are decoded. `file.md#anchor` only verifies the file exists. `#anchor`-only
+  are decoded. Query strings and fragments are removed before checking, so
+  `file.md?raw=1#anchor` only verifies the file exists. `#anchor`-only
   links are skipped.
 - http(s) links get a `HEAD` request with a 10s timeout, following redirects;
   when the server answers HEAD with `403`/`405` (common "no HEAD here"
   responses), one `GET` is tried before calling it broken. Status `>= 400`
-  or any network error means broken. Identical URLs are checked once.
+  or any network error means broken. Identical URLs are deduplicated within
+  each file; HTTP results are cached across files. Other URL schemes are skipped.
 - Links inside fenced (```/~~~), indented, and inline code are ignored —
   examples in your docs won't trip the checker.
 
