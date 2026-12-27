@@ -20,19 +20,23 @@ TIMEOUT = 10
 # The URL may contain one level of balanced parentheses (Wikipedia-style).
 LINK_RE = re.compile(
     r"(!?)\[([^\]]*)\]\("
-    r"((?:[^()\s]|\([^()]*\))+)"
-    r"(?:\s+\"[^\"]*\")?"
+    r"(?:<([^>\n]*)>|((?:[^()\s<>]|\([^()]*\))+))"
+    r"(?:\s+(?:\"[^\"]*\"|'[^']*'|\([^()]*\)))?"
     r"\)"
 )
 # Matches [text][label], [text][] and ![alt][label] (reference-style links).
 REFLINK_RE = re.compile(r"(!?)\[([^\]]*)\]\[([^\]]*)\]")
 # Matches [label]: url reference definitions.
-REFDEF_RE = re.compile(r"(?m)^[ ]{0,3}\[([^\]]+)\]:\s*<?(\S+?)>?(?:\s|$)")
+REFDEF_RE = re.compile(r"(?m)^[ ]{0,3}\[([^\]]+)\]:[ \t]*(?:<([^>\n]*)>|([^\s]+))")
 # Matches <https://example.com> autolinks.
 AUTOLINK_RE = re.compile(r"<(https?://[^>\s]+)>")
 # Matches bare http(s) URLs not inside markup. Parens are allowed and then
 # balanced (a trailing ")" without a match is sentence punctuation).
 BARE_URL_RE = re.compile(r"(?<![\]<\"'`=])(https?://[^\s<>\]\"'`]+)")
+
+SHORTCUT_RE = re.compile(r"(!?)\[([^\]\n]+)\]")
+HTML_TAG_RE = re.compile(r"<\s*(a|img)\b[^>]*>", re.IGNORECASE)
+HTML_ATTR_RE = re.compile(r"(?:^|\s)(href|src)\s*=\s*([\"'])(.*?)\2", re.IGNORECASE | re.DOTALL)
 
 KINDS = ("link", "image", "autolink", "bare")
 
@@ -83,8 +87,10 @@ def extract_links(text):
             seen.add(url)
             yield url, kind
 
+    occupied = []
     for m in LINK_RE.finditer(masked):
-        bang, url = m.group(1), m.group(3)
+        occupied.append(m.span())
+        bang, url = m.group(1), m.group(3) if m.group(3) is not None else m.group(4)
         if url.startswith("#"):  # anchor-only links: nothing to check
             continue
         kind = "image" if bang else "link"
@@ -92,13 +98,34 @@ def extract_links(text):
     # Reference-style links: resolve [text][label] / [text][] via definitions.
     defs = {}
     for m in REFDEF_RE.finditer(masked):
-        defs[m.group(1).strip().lower()] = m.group(2)
+        occupied.append(m.span())
+        label = m.group(1).strip().lower()
+        if not label.startswith("^"):
+            defs[label] = m.group(2) if m.group(2) is not None else m.group(3)
     for m in REFLINK_RE.finditer(masked):
+        occupied.append(m.span())
         bang, text, label = m.group(1), m.group(2), m.group(3)
         url = defs.get((label or text).strip().lower())
         if not url or url.startswith("#"):
             continue
         yield from emit(url, "image" if bang else "link")
+    for m in SHORTCUT_RE.finditer(masked):
+        if any(m.start() < end and m.end() > start for start, end in occupied):
+            continue
+        label = m.group(2).strip().lower()
+        if label.startswith("^"):
+            continue
+        url = defs.get(label)
+        if url and not url.startswith("#"):
+            yield from emit(url, "image" if m.group(1) else "link")
+    for m in HTML_TAG_RE.finditer(masked):
+        tag = m.group(1).lower()
+        for attr in HTML_ATTR_RE.finditer(m.group(0)):
+            if attr.group(1).lower() == ("href" if tag == "a" else "src"):
+                url = attr.group(3)
+                if url and not url.startswith("#"):
+                    yield from emit(url, "image" if tag == "img" else "link")
+                break
     for m in AUTOLINK_RE.finditer(masked):
         yield from emit(m.group(1), "autolink")
     for m in BARE_URL_RE.finditer(masked):
@@ -113,7 +140,7 @@ def check_local(url, base_dir, root_dir=None):
     `root_dir` is the scan root (for "/root/relative" links). URL-encoded
     characters (%20 etc.) are decoded before checking.
     """
-    path = urllib.parse.unquote(url.split("#", 1)[0])
+    path = urllib.parse.unquote(url.split("#", 1)[0].split("?", 1)[0])
     if not path:  # pure anchor into this file: always OK
         return None
     if path.startswith("/"):
@@ -128,7 +155,7 @@ def check_local(url, base_dir, root_dir=None):
 
 def _check_http_method(url, method, opener=None):
     req = urllib.request.Request(url, method=method,
-                                 headers={"User-Agent": "md-link-check/1.0"})
+                                 headers={"User-Agent": "md-link-check/0.2.0"})
     try:
         with (opener or urllib.request).urlopen(req, timeout=TIMEOUT) as resp:
             code = resp.status
@@ -158,9 +185,11 @@ def scan_files(paths, no_network=False, opener=None):
     for p in paths:
         ap = os.path.abspath(p)
         if os.path.isdir(ap):
-            for root, _, names in os.walk(ap):
+            for root, dirs, names in os.walk(ap):
+                dirs[:] = [d for d in dirs if d not in
+                           {".git", "node_modules", "__pycache__", ".venv", "venv"}]
                 files.extend((os.path.join(root, n), ap) for n in names
-                             if n.endswith(".md"))
+                             if n.lower().endswith((".md", ".markdown")))
         elif os.path.isfile(ap):
             files.append((ap, os.path.dirname(ap)))
         else:
@@ -179,6 +208,8 @@ def scan_files(paths, no_network=False, opener=None):
         for url, kind in extract_links(text):
             parsed = urllib.parse.urlparse(url)
             if parsed.scheme in ("http", "https") and no_network:
+                continue
+            if parsed.scheme and parsed.scheme not in ("http", "https"):
                 continue
             n_checked += 1
             if parsed.scheme in ("http", "https"):
@@ -217,6 +248,7 @@ def main(argv=None):
         description="Find broken links in markdown files.")
     ap.add_argument("paths", nargs="+",
                     help="markdown files or directories (recursive)")
+    ap.add_argument("--version", action="version", version="md-link-check 0.2.0")
     ap.add_argument("--no-network", action="store_true",
                     help="skip http(s) link checks")
     ap.add_argument("--json", action="store_true",
