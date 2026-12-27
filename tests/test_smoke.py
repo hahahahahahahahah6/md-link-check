@@ -258,6 +258,86 @@ class TestMdLinkCheck(unittest.TestCase):
         results, _ = md_link_check.scan_files([md], no_network=True)
         self.assertEqual(results[md], [])
 
+    def test_angle_destinations_and_titles(self):
+        text = "[a](<my file.md> \"title\") ![alt](<img 1.png> 't')"
+        self.assertEqual(list(md_link_check.extract_links(text)),
+                         [("my file.md", "link"), ("img 1.png", "image")])
+
+    def test_all_title_forms(self):
+        for title in ('"t"', "'t'", '(t)'):
+            with self.subTest(title=title):
+                self.assertEqual(list(md_link_check.extract_links(
+                    "[a](b.md %s)" % title)), [("b.md", "link")])
+
+    def test_shortcuts_and_footnotes(self):
+        text = ("[guide] ![logo] [unknown] text[^1]\n"
+                "[guide]: docs/guide.md\n[logo]: logo.png\n"
+                "[^1]: See appendix\n")
+        self.assertEqual(list(md_link_check.extract_links(text)),
+                         [("docs/guide.md", "link"), ("logo.png", "image")])
+
+    def test_shortcuts_do_not_overlap_links(self):
+        text = ("[guide](inline.md) [other][ref]\n"
+                "[guide]: wrong.md\n[other]: wrong2.md\n[ref]: ref.md\n")
+        self.assertEqual(list(md_link_check.extract_links(text)),
+                         [("inline.md", "link"), ("ref.md", "link")])
+
+    def test_angle_reference_definition(self):
+        text = '[x][x] [plain]\n[x]: <my file.md> "title"\n[plain]: plain.md\n'
+        self.assertEqual(list(md_link_check.extract_links(text)),
+                         [("my file.md", "link"), ("plain.md", "link")])
+
+    def test_html_links(self):
+        text = ("<a class='x' HREF=\"gone.md\" id='z'>x</a> "
+                "<a href='other.md'>y</a> <img alt='x' SRC=\"missing.png\"> "
+                "<a href='#top'>anchor</a><a href=''>empty</a>")
+        self.assertEqual(list(md_link_check.extract_links(text)),
+                         [("gone.md", "link"), ("other.md", "link"),
+                          ("missing.png", "image")])
+
+    def test_directory_extensions_and_skipped_directories(self):
+        for dirname in ('.git', 'node_modules', '__pycache__', '.venv', 'venv'):
+            os.makedirs(os.path.join(self.tmp.name, dirname))
+            self.write(dirname + '/hidden.md', '[x](missing)')
+        for name in ('a.MD', 'b.Md', 'c.markdown', 'd.MARKDOWN'):
+            self.write(name, '[x](missing)')
+        results, n = md_link_check.scan_files([self.tmp.name], no_network=True)
+        self.assertEqual(len(results), 4)
+        self.assertEqual(n, 4)
+
+    def test_checked_excludes_schemes_and_offline_http(self):
+        md = self.write('README.md', '[m](mailto:a@b) [t](tel:123) '
+                        '[f](ftp://host/file) [h](https://example.com) [l](missing)')
+        results, n = md_link_check.scan_files([md], no_network=True)
+        self.assertEqual(n, 1)
+        self.assertEqual(results[md][0]['url'], 'missing')
+
+    def test_local_query_and_fragment(self):
+        self.write('b.md', 'ok')
+        md = self.write('README.md', '[a](b.md?raw=1) [b](b.md?raw=1#frag)')
+        results, n = md_link_check.scan_files([md], no_network=True)
+        self.assertEqual(n, 2)
+        self.assertEqual(results[md], [])
+
+    def test_version_and_user_agent(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf), self.assertRaises(SystemExit) as exit_info:
+            md_link_check.main(['--version'])
+        self.assertEqual(exit_info.exception.code, 0)
+        self.assertEqual(buf.getvalue(), 'md-link-check 0.2.0\n')
+        class Opener:
+            def urlopen(self, request, timeout):
+                self.agent = request.get_header('User-agent')
+                return self
+            def __enter__(self):
+                self.status = 200
+                return self
+            def __exit__(self, *args):
+                pass
+        opener = Opener()
+        self.assertIsNone(md_link_check.check_http('https://example.com', opener))
+        self.assertEqual(opener.agent, 'md-link-check/0.2.0')
+
 
 if __name__ == "__main__":
     unittest.main()
